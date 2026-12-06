@@ -1,0 +1,27 @@
+# Cloudflare Worker: платный x402 API курсов для ИИ-агентов.
+# Отдельный воркер и отдельный поддомен — основной сайт не затрагивается.
+#
+# Деплой:
+#   npx wrangler deploy --config worker/api/wrangler.toml
+#
+# Маршрут: api.ratescout.ru/*  (зона ratescout.ru уже в Cloudflare).
+# DNS: A-запись api → 192.0.2.1, Proxied (оранжевое облако).
+# Воркер перехватывает трафик раньше, поэтому реальный адрес не нужен.
+
+name = "ratescout-api"
+main = "x402-api.js"
+compatibility_date = "2026-01-01"
+
+routes = [
+  { pattern = "api.ratescout.ru/*", zone_name = "ratescout.ru" }
+]
+
+# Платный маршрут не должен попадать под WAF-правила сайта.
+# На Free-плане лимит 5 custom rules и все 5 заняты, поэтому отдельное
+# правило-пропуск создать нельзя. Вместо этого в три существующих правила
+# (Old Chrome block, New Chrome check, Browser testing) добавлено условие
+# `and http.host ne "api.ratescout.ru"` — они пропускают API-хост.
+# Правило anti-flood (50 запросов/10 с на IP) оставлено: агентам не мешает.
+
+# workers.dev отключён — воркер доступен только через api.ratescout.ru.
+workers_dev = false

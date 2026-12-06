@@ -20,3 +20,6 @@ fng.json
 trending.json
 yandex.json
 metrika.json
+
+# Cloudflare Workers build cache
+.wrangler/
