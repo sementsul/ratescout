@@ -29,6 +29,15 @@ const DECIMALS = 18;
 const FACILITATOR = "https://facilitator.payai.network";
 
 /**
+ * Метаданные сервиса для каталога Bazaar.
+ * Ограничения фасилитатора: serviceName и теги — печатный ASCII, ≤ 32 символов;
+ * тегов не больше 5. Иконка — абсолютный http(s) URL, не IP и не localhost.
+ */
+const SERVICE_NAME = "RateScout";
+const SERVICE_TAGS = ["exchange-rates", "currency", "crypto", "russia"];
+const SERVICE_ICON = "https://ratescout.ru/favicon.svg";
+
+/**
  * Источники курсов, по порядку.
  *
  * Первым идёт origin GitHub Pages: там тот же файл, но нет WAF-челленджей
@@ -183,7 +192,50 @@ function topPairs(rates, n) {
 // ---------------------------------------------------------------- x402
 
 function resourceInfo(url, description) {
-  return { url, description, mimeType: "application/json" };
+  return {
+    url,
+    description,
+    mimeType: "application/json",
+    // Метаданные сервиса: фасилитатор переносит их в каталог Bazaar.
+    serviceName: SERVICE_NAME,
+    tags: SERVICE_TAGS,
+    iconUrl: SERVICE_ICON,
+  };
+}
+
+/**
+ * JSON Schema для extensions.bazaar.info.
+ * Спека bazaar требует её обязательно: фасилитатор валидирует info по этой
+ * схеме и без неё ресурс в каталог НЕ попадает. `$ref`/`$id` разрешены
+ * только как локальные указатели — внешние запрещены.
+ */
+function bazaarSchema() {
+  return {
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    type: "object",
+    properties: {
+      input: {
+        type: "object",
+        properties: {
+          type: { type: "string", const: "http" },
+          method: { type: "string", enum: ["GET", "HEAD", "DELETE"] },
+          queryParams: { type: "object", additionalProperties: { type: "string" } },
+          headers: { type: "object", additionalProperties: { type: "string" } },
+        },
+        required: ["type", "method"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          type: { type: "string" },
+          example: { type: "object" },
+        },
+        required: ["type"],
+      },
+    },
+    required: ["input"],
+  };
 }
 
 function paymentRequirements(route, url) {
@@ -219,6 +271,8 @@ function buildPaymentRequired(route, url, pathname, queryExample) {
             example: { from: "tether-trc20", to: "sberbank", rate: "92.15", count: 37, reserve: "1250000" },
           },
         },
+        // Обязательно: без schema фасилитатор отклоняет info при каталогизации.
+        schema: bazaarSchema(),
       },
     },
   };

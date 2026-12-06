@@ -108,7 +108,8 @@ cd worker/api
 npx wrangler deploy --config wrangler.toml
 ```
 
-**Задеплоено 6 декабря 2026**, версия `b61534b1-1343-418f-a2da-5f7a1617a3cd`.
+**Задеплоено 6 декабря 2026**, актуальная версия `31f79d5e-ae6e-499e-a34e-a786a1380f5b`
+(первая — `b61534b1-1343-418f-a2da-5f7a1617a3cd`, затем добавлена `bazaar.schema`).
 Проверено на живом домене: `/` `/health` `/sample` `/currencies` → `200`,
 `/kursy` и `/kursy/top` → `402` с корректным `PAYMENT-REQUIRED`,
 неизвестный путь → `404`, поддельная подпись → `402 payment_invalid`
@@ -142,15 +143,42 @@ npx wrangler deploy --config wrangler.toml
 
 ## Регистрация в Bazaar
 
-Чтобы агенты находили сервис, эндпоинт должен попасть в каталог Bazaar.
-Он наполняется фасилитатором при **оплаченных** запросах, поэтому:
+Каталог Bazaar наполняется только при **оплаченных** запросах. Проверено на
+практике: нужны три условия, и все три обязательны.
 
-1. сделать один реальный платёж на `/kursy` (нужен кошелёк с USDT в BNB);
-2. проверить появление в каталоге:
-   `GET https://facilitator.payai.network/discovery/resources`
+1. **`extensions.bazaar.info`** в теле `402` — что за эндпоинт и как его звать.
+2. **`extensions.bazaar.schema`** — JSON Schema (Draft 2020-12), по которой
+   фасилитатор валидирует `info`. Без неё платёж проходит, деньги списываются,
+   но ресурс в каталог **не попадает**. Именно на этом я потерял первые две
+   транзакции.
+3. **Клиент обязан вернуть расширение** (`extensions.bazaar`) в
+   `PaymentPayload`. Спека прямо говорит: «If the extension is omitted,
+   discovery cataloging will not occur».
 
-До первого платежа сервис в каталоге не появится — это ограничение Bazaar,
-а не ошибка настройки.
+Порядок регистрации:
+
+```bash
+# 1. один реальный платёж (нужен кошелёк с USDT в BNB)
+# 2. проверить появление в каталоге
+curl "https://facilitator.payai.network/discovery/resources?payTo=0x922598c9D529836b4b475cE74188D5EeFFb83a88"
+```
+
+**Зарегистрировано 6 декабря 2026**, оба ресурса:
+
+| Ресурс | Цена |
+|---|---|
+| `https://api.ratescout.ru/kursy` | 0.001 USDT |
+| `https://api.ratescout.ru/kursy/top` | 0.002 USDT |
+
+Проверка, что сервис действительно находится:
+
+```bash
+curl "https://facilitator.payai.network/discovery/search?query=currency%20exchange%20rates"
+# в выдаче — https://api.ratescout.ru/kursy, serviceName RateScout
+```
+
+Метаданные в каталоге: `serviceName: RateScout`, теги
+`exchange-rates, currency, crypto, russia`, иконка `ratescout.ru/favicon.svg`.
 
 ## Честно о перспективах
 
@@ -159,5 +187,5 @@ x402 платят **агенты** (Claude Code, Cursor, MCP-клиенты), а
 не достанет — он просто уйдёт. Так что доход зависит от того, найдёт ли сервис
 свою аудиторию среди агентов, а не от объёма краулинга.
 
-Пока платёж не прошёл хотя бы раз, это работающая заготовка, а не источник
-дохода.
+Сервис в каталоге и технически работоспособен, но реальных внешних платежей
+пока не было: оба платежа при регистрации сделаны со своего кошелька.

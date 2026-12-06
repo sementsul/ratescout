@@ -189,6 +189,58 @@ await ta("402 несёт bazaar-расширение для обнаружени
   assert.equal(pr.extensions.bazaar.info.input.method, "GET");
 });
 
+// Без schema фасилитатор отклоняет info при каталогизации — проверено
+// реальной оплатой: транзакция прошла, но в каталог Bazaar ресурс не попал.
+await ta("bazaar несёт schema (без неё фасилитатор не каталогизирует)", async () => {
+  const r = await route(req("/kursy?from=tether-trc20&to=sberbank"), ctx);
+  const pr = b64decodeJson(r.headers.get("PAYMENT-REQUIRED"));
+  const sch = pr.extensions?.bazaar?.schema;
+  assert.ok(sch, "нет extensions.bazaar.schema");
+  assert.equal(sch.type, "object");
+  assert.ok(Array.isArray(sch.required) && sch.required.includes("input"), "schema.required без input");
+  assert.ok(sch.properties?.input, "schema без properties.input");
+  // спека требует Draft 2020-12 и запрещает внешние $ref/$id
+  assert.match(sch.$schema, /2020-12/);
+  assert.equal(JSON.stringify(sch).includes("http://"), false);
+});
+
+await ta("schema описывает наш собственный info (самовалидация)", async () => {
+  const r = await route(req("/kursy?from=tether-trc20&to=sberbank"), ctx);
+  const bz = b64decodeJson(r.headers.get("PAYMENT-REQUIRED")).extensions.bazaar;
+  const info = bz.info;
+  const input = bz.schema.properties.input;
+
+  // то, что schema требует, реально присутствует
+  for (const f of input.required) {
+    assert.ok(info.input[f] !== undefined, `info.input без обязательного ${f}`);
+  }
+  // дополнительные поля запрещены (additionalProperties: false)
+  for (const k of Object.keys(info.input)) {
+    assert.ok(input.properties[k], `info.input.${k} не описан в schema`);
+  }
+  assert.equal(info.input.type, input.properties.type.const);
+  assert.ok(input.properties.method.enum.includes(info.input.method));
+  // output
+  assert.ok(bz.schema.properties.output.properties[info.output.type] === undefined);
+  assert.ok(bz.schema.properties.output.properties.type);
+});
+
+await ta("resource несёт метаданные сервиса для каталога", async () => {
+  const r = await route(req("/kursy/top"), ctx);
+  const pr = b64decodeJson(r.headers.get("PAYMENT-REQUIRED"));
+  const res = pr.resource;
+  // правила фасилитатора: ASCII ≤ 32 символов
+  assert.ok(res.serviceName && res.serviceName.length <= 32);
+  assert.match(res.serviceName, /^[\x20-\x7E]+$/);
+  assert.ok(Array.isArray(res.tags) && res.tags.length <= 5);
+  for (const tag of res.tags) {
+    assert.ok(tag.length <= 32, `тег длиннее 32: ${tag}`);
+    assert.match(tag, /^[\x20-\x7E]+$/);
+  }
+  assert.match(res.iconUrl, /^https?:\/\//);
+  assert.equal(res.iconUrl.includes("localhost"), false);
+});
+
 await ta("битый PAYMENT-SIGNATURE даёт 402, а не 500", async () => {
   // заголовок HTTP может содержать только ASCII, поэтому мусор — латиницей
   const r = await route(req("/kursy?from=tether-trc20&to=sberbank", { "PAYMENT-SIGNATURE": "not-base64!!" }), ctx);
