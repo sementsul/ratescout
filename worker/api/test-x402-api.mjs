@@ -14,8 +14,9 @@ import assert from "node:assert/strict";
 
 const mod = await import("./x402-api.js");
 const {
-  WALLET, NETWORK, ASSET, TRANSFER_METHOD, DECIMALS, PAID,
-  toAtomic, paymentRequirements, b64encodeJson, b64decodeJson,
+  WALLET, NETWORK, ASSET, TRANSFER_METHOD, DECIMALS, NETWORKS, DEFAULT_NETWORK, PAID,
+  toAtomic, paymentRequirements, allPaymentRequirements, pickRequirements,
+  b64encodeJson, b64decodeJson, openapiDoc,
   splitPair, topPairs, route,
 } = mod.default.__X402_TEST__ ?? globalThis.__X402_TEST__;
 
@@ -84,8 +85,13 @@ t("сумма без дробной части", () => {
 
 t("цена маршрута — строка из цифр (совместимо с BigInt)", () => {
   for (const [p, r] of Object.entries(PAID)) {
-    assert.match(r.price, /^[1-9][0-9]*$/, `${p}: цена должна быть целым числом атомарных единиц`);
-    assert.ok(BigInt(r.price) > 0n, `${p}: цена должна быть больше нуля`);
+    assert.match(r.priceUsd, /^[0-9]+\.[0-9]+$/, `${p}: цена должна быть десятичной строкой`);
+    // Проверяем атомарные единицы в каждой сети: decimals разные (18 и 6).
+    for (const [k, net] of Object.entries(NETWORKS)) {
+      const atomic = toAtomic(r.priceUsd, net.decimals);
+      assert.match(atomic, /^[1-9][0-9]*$/, `${p}/${k}: атомарная цена должна быть целым > 0`);
+      assert.ok(BigInt(atomic) > 0n, `${p}/${k}: цена должна быть больше нуля`);
+    }
   }
 });
 
@@ -113,6 +119,49 @@ t("extra описывает Permit2 и EIP-712-домен токена", () => {
 t("maxTimeoutSeconds в разумных пределах", () => {
   const req = paymentRequirements(PAID["/kursy"], "https://api.ratescout.ru/kursy");
   assert.ok(req.maxTimeoutSeconds > 0 && req.maxTimeoutSeconds <= 3600);
+});
+
+// ---------------------------------------------------------------- несколько сетей
+
+t("accepts перечисляет BNB и Base", () => {
+  const all = allPaymentRequirements(PAID["/kursy"], "https://api.ratescout.ru/kursy");
+  assert.equal(all.length, 2, "должно быть два варианта оплаты");
+  const nets = all.map((r) => r.network);
+  assert.ok(nets.includes("eip155:56"));
+  assert.ok(nets.includes("eip155:8453"));
+});
+
+t("суммы в атомарных единицах учитывают decimals каждой сети", () => {
+  const all = allPaymentRequirements(PAID["/kursy"], "https://api.ratescout.ru/kursy");
+  const bnb = all.find((r) => r.network === "eip155:56");
+  const base = all.find((r) => r.network === "eip155:8453");
+  // 0.001 USDT при 18 decimals и 0.001 USDC при 6 decimals.
+  assert.equal(bnb.amount, "1000000000000000");
+  assert.equal(base.amount, "1000");
+});
+
+t("payTo у каждой сети свой кошелёк", () => {
+  const all = allPaymentRequirements(PAID["/kursy"], "https://api.ratescout.ru/kursy");
+  const addrs = all.map((r) => r.payTo);
+  assert.equal(new Set(addrs).size, 2, "кошельки BNB и Base должны различаться");
+  for (const a of addrs) assert.match(a, /^0x[0-9a-fA-F]{40}$/);
+});
+
+t("pickRequirements берёт сеть из accepted клиента", () => {
+  const base = pickRequirements(PAID["/kursy"], "https://api.ratescout.ru/kursy", {
+    accepted: { network: "eip155:8453", asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913" },
+  });
+  assert.equal(base.network, "eip155:8453");
+
+  const bnb = pickRequirements(PAID["/kursy"], "https://api.ratescout.ru/kursy", {
+    accepted: { network: "eip155:56" },
+  });
+  assert.equal(bnb.network, "eip155:56");
+});
+
+t("pickRequirements без подсказки отдаёт сеть по умолчанию", () => {
+  const r = pickRequirements(PAID["/kursy"], "https://api.ratescout.ru/kursy", {});
+  assert.equal(r.network, NETWORK);
 });
 
 // ---------------------------------------------------------------- base64
@@ -157,8 +206,14 @@ await ta("GET / отдаёт описание без оплаты", async () => 
   assert.equal(r.status, 200);
   const j = await r.json();
   assert.ok(j.pricing, "должен быть блок pricing");
-  assert.equal(j.pricing.network, NETWORK);
-  assert.equal(j.pricing.assetTransferMethod, "permit2");
+  // Обе сети должны быть видны агенту уже в описании сервиса.
+  const nets = j.pricing.networks.map((n) => n.network);
+  assert.ok(nets.includes("eip155:56"), "должна быть сеть BNB");
+  assert.ok(nets.includes("eip155:8453"), "должна быть сеть Base");
+  const bnb = j.pricing.networks.find((n) => n.network === "eip155:56");
+  assert.equal(bnb.assetTransferMethod, "permit2", "USDT в BNB без EIP-3009, нужен permit2");
+  const base = j.pricing.networks.find((n) => n.network === "eip155:8453");
+  assert.equal(base.assetTransferMethod, "eip3009", "USDC в Base поддерживает EIP-3009");
 });
 
 await ta("GET /health живой", async () => {
@@ -267,6 +322,53 @@ await ta("OPTIONS отвечает 204 и разрешает PAYMENT-SIGNATURE",
 await ta("POST отклоняется", async () => {
   const r = await route(new Request("https://api.ratescout.ru/kursy", { method: "POST" }), ctx);
   assert.equal(r.status, 405);
+});
+
+// ---------------------------------------------------------------- OpenAPI (обнаружение)
+
+await ta("GET /openapi.json отдаётся без оплаты", async () => {
+  const r = await route(req("/openapi.json"), ctx);
+  assert.equal(r.status, 200);
+  const j = await r.json();
+  assert.equal(j.openapi, "3.1.0");
+  assert.ok(j.info.title, "должен быть info.title");
+  assert.ok(j.info["x-guidance"], "x-guidance нужен агентам для ориентации");
+  assert.ok(j.info.contact?.email, "contact.email нужен x402scan для подтверждения origin");
+  assert.ok(j.paths, "должен быть paths");
+});
+
+await ta("каждая платная операция несёт 402 и x-payment-info", () => {
+  const j = openapiDoc(new URL("https://api.ratescout.ru"));
+  const paid = ["/kursy", "/kursy/top"];
+  for (const p of paid) {
+    const op = j.paths[p]?.get;
+    assert.ok(op, `${p}: операция должна быть в paths`);
+    assert.ok(op.responses?.["402"], `${p}: нужен ответ 402`);
+    const info = op["x-payment-info"];
+    assert.ok(info, `${p}: нужен x-payment-info`);
+    assert.equal(info.price.mode, "fixed");
+    assert.equal(info.price.currency, "USD");
+    assert.match(info.price.amount, /^[0-9]+\.[0-9]+$/, `${p}: цена в долларах, не в атомарных единицах`);
+    assert.ok(Array.isArray(info.protocols) && info.protocols[0].x402 !== undefined, `${p}: protocols=[{x402:{}}]`);
+  }
+});
+
+await ta("бесплатные операции помечены security: [] и не имеют цены", () => {
+  const j = openapiDoc(new URL("https://api.ratescout.ru"));
+  for (const p of ["/currencies", "/sample", "/health"]) {
+    const op = j.paths[p]?.get;
+    assert.ok(op, `${p}: должен быть описан`);
+    assert.deepEqual(op.security, [], `${p}: бесплатный маршрут помечается security: []`);
+    assert.equal(op["x-payment-info"], undefined, `${p}: у бесплатного не должно быть цены`);
+  }
+});
+
+await ta("цена в x-payment-info совпадает с PAID", () => {
+  const j = openapiDoc(new URL("https://api.ratescout.ru"));
+  for (const [p, r] of Object.entries(PAID)) {
+    const amount = j.paths[p].get["x-payment-info"].price.amount;
+    assert.equal(amount, r.priceUsd, `${p}: цена в OpenAPI должна совпадать с прайсом`);
+  }
 });
 
 // ---------------------------------------------------------------- итог

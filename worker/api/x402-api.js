@@ -18,15 +18,50 @@
  * на Free-плане это единственный способ уложиться в лимит CPU.
  */
 
-const WALLET = "0x922598c9D529836b4b475cE74188D5EeFFb83a88";
-const NETWORK = "eip155:56";
-const ASSET = "0x55d398326f99059fF775485246999027B3197955";
-const ASSET_NAME = "Tether USD";
-const ASSET_VERSION = "1";
-const TRANSFER_METHOD = "permit2";
-const DECIMALS = 18;
-
 const FACILITATOR = "https://facilitator.payai.network";
+
+/**
+ * Сети оплаты.
+ *
+ * Каталоги x402 (x402scan, x402 Tools) принимают только Base и Solana —
+ * BNB Chain они не знают вовсе («No supported networks. Got: [eip155:56].
+ * Supported: [base, solana]»). Поэтому в ответе 402 отдаём ДВЕ сети:
+ * агент платит там, где ему удобнее, а каталоги находят нас по Base.
+ *
+ * BNB: USDT (BEP-20), без EIP-3009 → permit2, 18 decimals.
+ * Base: USDC, с EIP-3009 → gasless для плательщика, 6 decimals.
+ */
+const NETWORKS = {
+  bnb: {
+    network: "eip155:56",
+    asset: "0x55d398326f99059fF775485246999027B3197955",
+    name: "Tether USD",
+    version: "1",
+    decimals: 18,
+    transferMethod: "permit2",
+    payTo: "0x922598c9D529836b4b475cE74188D5EeFFb83a88",
+  },
+  base: {
+    network: "eip155:8453",
+    asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+    name: "USD Coin",
+    version: "2",
+    decimals: 6,
+    transferMethod: "eip3009",
+    payTo: "0x99c3A1f277171A3d766B02a0cd4015fBD1e41610",
+  },
+};
+
+/** Сеть по умолчанию — первой в списке accepts. */
+const DEFAULT_NETWORK = "bnb";
+
+const WALLET = NETWORKS[DEFAULT_NETWORK].payTo;
+const NETWORK = NETWORKS[DEFAULT_NETWORK].network;
+const ASSET = NETWORKS[DEFAULT_NETWORK].asset;
+const ASSET_NAME = NETWORKS[DEFAULT_NETWORK].name;
+const ASSET_VERSION = NETWORKS[DEFAULT_NETWORK].version;
+const TRANSFER_METHOD = NETWORKS[DEFAULT_NETWORK].transferMethod;
+const DECIMALS = NETWORKS[DEFAULT_NETWORK].decimals;
 
 /**
  * Метаданные сервиса для каталога Bazaar.
@@ -36,6 +71,13 @@ const FACILITATOR = "https://facilitator.payai.network";
 const SERVICE_NAME = "RateScout";
 const SERVICE_TAGS = ["exchange-rates", "currency", "crypto", "russia"];
 const SERVICE_ICON = "https://ratescout.ru/favicon.svg";
+
+/**
+ * Контакт для каталогов (info.contact.email в /openapi.json).
+ * x402scan использует его для подтверждения владения origin и для
+ * страницы продавца на Poncho. Тот же адрес указан в WHOIS домена.
+ */
+const CONTACT_EMAIL = "sementsul.maksim@gmail.com";
 
 /**
  * Источники курсов, по порядку.
@@ -60,22 +102,24 @@ const FETCH_UA =
 const MAX_TIMEOUT = 300;
 const ONE = 10n ** BigInt(DECIMALS);
 
-/** Атомарные единицы USDT (18 decimals) из человекочитаемой суммы. */
-function toAtomic(usd) {
+/**
+ * Атомарные единицы из человекочитаемой суммы.
+ * Decimals зависят от сети: USDT в BNB — 18, USDC в Base — 6.
+ */
+function toAtomic(usd, decimals = DECIMALS) {
   const [i, f = ""] = String(usd).split(".");
-  const frac = (f + "0".repeat(DECIMALS)).slice(0, DECIMALS);
-  return (BigInt(i || "0") * ONE + BigInt(frac || "0")).toString();
+  const frac = (f + "0".repeat(decimals)).slice(0, decimals);
+  const one = 10n ** BigInt(decimals);
+  return (BigInt(i || "0") * one + BigInt(frac || "0")).toString();
 }
 
 /** Платные маршруты. Цена за один вызов. */
 const PAID = {
   "/kursy": {
-    price: toAtomic("0.001"),
     priceUsd: "0.001",
     description: "Актуальный курс обмена одной пары: лучший курс, число обменников и резерв.",
   },
   "/kursy/top": {
-    price: toAtomic("0.002"),
     priceUsd: "0.002",
     description: "Топ направлений обмена по популярности с курсами и резервами.",
   },
@@ -238,21 +282,57 @@ function bazaarSchema() {
   };
 }
 
-function paymentRequirements(route, url) {
+/** Один вариант оплаты для конкретной сети. */
+function paymentRequirements(route, url, networkKey = DEFAULT_NETWORK) {
+  const net = NETWORKS[networkKey];
   return {
     scheme: "exact",
-    network: NETWORK,
-    amount: route.price,
-    asset: ASSET,
-    payTo: WALLET,
+    network: net.network,
+    amount: toAtomic(route.priceUsd, net.decimals),
+    asset: net.asset,
+    payTo: net.payTo,
     maxTimeoutSeconds: MAX_TIMEOUT,
     extra: {
-      name: ASSET_NAME,
-      version: ASSET_VERSION,
-      assetTransferMethod: TRANSFER_METHOD,
-      decimals: DECIMALS,
+      name: net.name,
+      version: net.version,
+      assetTransferMethod: net.transferMethod,
+      decimals: net.decimals,
     },
   };
+}
+
+/** Список вариантов оплаты по всем поддерживаемым сетям. */
+function allPaymentRequirements(route, url) {
+  return Object.keys(NETWORKS).map((k) => paymentRequirements(route, url, k));
+}
+
+/**
+ * Какой вариант оплаты выбрал клиент.
+ * Смотрим accepted (x402 v2), затем paymentRequirements, затем accepts[0];
+ * сравниваем по network + asset. Если не нашли — сеть по умолчанию.
+ */
+function pickRequirements(route, url, paymentPayload) {
+  const all = allPaymentRequirements(route, url).map((r, i) => ({
+    ...r,
+    _key: Object.keys(NETWORKS)[i],
+  }));
+
+  const claimed =
+    paymentPayload?.accepted ||
+    paymentPayload?.paymentRequirements ||
+    paymentPayload?.accepts?.[0] ||
+    null;
+
+  if (claimed) {
+    const hit = all.find(
+      (r) =>
+        r.network === claimed.network &&
+        (!claimed.asset || r.asset.toLowerCase() === String(claimed.asset).toLowerCase()),
+    );
+    if (hit) return hit;
+  }
+
+  return all.find((r) => r._key === DEFAULT_NETWORK) || all[0];
 }
 
 /** Объект PaymentRequired (x402 v2) + расширение Bazaar для обнаружения агентами. */
@@ -261,7 +341,8 @@ function buildPaymentRequired(route, url, pathname, queryExample) {
     x402Version: 2,
     error: "PAYMENT-SIGNATURE header is required",
     resource: resourceInfo(url, route.description),
-    accepts: [paymentRequirements(route, url)],
+    // Несколько сетей: агент выбирает, каталоги находят нас по Base.
+    accepts: allPaymentRequirements(route, url),
     extensions: {
       bazaar: {
         info: {
@@ -300,7 +381,6 @@ async function facilitatorPost(path, payload) {
  */
 async function handlePaid(request, route, pathname, url, ctx) {
   const sigHeader = request.headers.get("PAYMENT-SIGNATURE") || request.headers.get("X-PAYMENT");
-  const req = paymentRequirements(route, url);
   const queryExample = Object.fromEntries(url.searchParams);
 
   if (!sigHeader) {
@@ -318,7 +398,15 @@ async function handlePaid(request, route, pathname, url, ctx) {
     });
   }
 
-  const verifyBody = { x402Version: 2, paymentPayload, paymentRequirements: req };
+  /*
+   * Определяем сеть по присланному платежу: клиент кладёт выбранный вариант
+   * в accepted (или в paymentRequirements у старых клиентов). Проверяем
+   * именно его, а не сеть по умолчанию, иначе платёж в Base отвергнется.
+   */
+  const chosen = pickRequirements(route, url, paymentPayload);
+  const net = NETWORKS[chosen._key] || NETWORKS[DEFAULT_NETWORK];
+
+  const verifyBody = { x402Version: 2, paymentPayload, paymentRequirements: chosen };
 
   let verify;
   try {
@@ -362,7 +450,7 @@ async function handlePaid(request, route, pathname, url, ctx) {
     "PAYMENT-RESPONSE": b64encodeJson({
       success: settleBody.success === true,
       transaction: settleBody.transaction || "",
-      network: NETWORK,
+      network: net.network,
       payer: verify.body.payer || settleBody.payer || "",
       ...(settleBody.errorReason ? { errorReason: settleBody.errorReason } : {}),
     }),
@@ -371,7 +459,12 @@ async function handlePaid(request, route, pathname, url, ctx) {
   return json(
     {
       ok: true,
-      paid: { amount: route.price, amountUsd: route.priceUsd, asset: "USDT", network: NETWORK },
+      paid: {
+        amount: chosen.amount,
+        amountUsd: route.priceUsd,
+        asset: net.network === NETWORKS.base.network ? "USDC" : "USDT",
+        network: net.network,
+      },
       payer: verify.body.payer || "",
       ...payload,
     },
@@ -416,23 +509,194 @@ async function buildPayload(pathname, url, ctx) {
 
 // ---------------------------------------------------------------- бесплатные маршруты
 
+/**
+ * OpenAPI 3.1 — канонический документ обнаружения для x402scan и агентов.
+ *
+ * x402scan берёт список маршрутов именно отсюда (GET /openapi.json), а не из
+ * 402-ответа: без этого документа регистрация падает с «No discovery document
+ * found». Для платных операций обязательны responses["402"] и x-payment-info;
+ * цену в x-payment-info пишем в долларах (десятичная строка), а в accepts —
+ * в атомарных единицах токена, это разные вещи.
+ */
+function openapiDoc(url) {
+  const paidPath = (route, extraParams) => ({
+    get: {
+      operationId: "kursy" + extraParams.map((p) => p.name).join(""),
+      summary: route.description,
+      tags: ["Exchange rates"],
+      "x-payment-info": {
+        price: { mode: "fixed", currency: "USD", amount: route.priceUsd },
+        protocols: [{ x402: {} }],
+      },
+      parameters: extraParams,
+      responses: {
+        200: {
+          description: "Курс найден",
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                properties: {
+                  ok: { type: "boolean" },
+                  paid: { type: "object" },
+                  from: { type: "string" },
+                  to: { type: "string" },
+                  found: { type: "boolean" },
+                  rate: { type: "string" },
+                  count: { type: "integer" },
+                  reserve: { type: "string" },
+                },
+              },
+            },
+          },
+        },
+        402: { description: "Payment Required" },
+      },
+    },
+  });
+
+  const slugParam = (name, description) => ({
+    name,
+    in: "query",
+    required: true,
+    description,
+    schema: { type: "string" },
+    example: name === "from" ? "tether-trc20" : "sberbank",
+  });
+
+  return {
+    openapi: "3.1.0",
+    info: {
+      title: "RateScout — курсы обменников",
+      version: "1.0.0",
+      description:
+        "Агрегированные курсы обмена валют и криптовалют с российских обменников. " +
+        "Оплата по протоколу x402: USDT в BNB Chain или USDC в Base.",
+      "x-guidance":
+        "Чтобы получить курс пары, вызовите GET /kursy?from=<слаг>&to=<слаг>. " +
+        "Список допустимых слагов — GET /currencies (бесплатно). " +
+        "Ответ без заголовка PAYMENT-SIGNATURE — 402 с заголовком PAYMENT-REQUIRED: " +
+        "выберите вариант из accepts (BNB/USDT или Base/USDC), подпишите перевод " +
+        "и повторите запрос с PAYMENT-SIGNATURE. Цена за один вызов: " +
+        PAID["/kursy"].priceUsd + " USD за /kursy и " + PAID["/kursy/top"].priceUsd + " USD за /kursy/top.",
+      contact: { email: CONTACT_EMAIL },
+    },
+    servers: [{ url: url.origin }],
+    paths: {
+      "/kursy": paidPath(PAID["/kursy"], [
+        slugParam("from", "Слаг валюты, которую отдаёт пользователь"),
+        slugParam("to", "Слаг валюты, которую пользователь получает"),
+      ]),
+      "/kursy/top": {
+        get: {
+          operationId: "kursyTop",
+          summary: PAID["/kursy/top"].description,
+          tags: ["Exchange rates"],
+          "x-payment-info": {
+            price: { mode: "fixed", currency: "USD", amount: PAID["/kursy/top"].priceUsd },
+            protocols: [{ x402: {} }],
+          },
+          parameters: [
+            {
+              name: "n",
+              in: "query",
+              required: false,
+              description: "Сколько направлений вернуть (по умолчанию 20)",
+              schema: { type: "integer", minimum: 1, maximum: 100, default: 20 },
+            },
+          ],
+          responses: {
+            200: {
+              description: "Список направлений",
+              content: {
+                "application/json": {
+                  schema: {
+                    type: "object",
+                    properties: {
+                      ok: { type: "boolean" },
+                      paid: { type: "object" },
+                      pairs: { type: "array", items: { type: "object" } },
+                    },
+                  },
+                },
+              },
+            },
+            402: { description: "Payment Required" },
+          },
+        },
+      },
+      "/currencies": {
+        get: {
+          operationId: "currencies",
+          summary: "Список слагов валют (бесплатно)",
+          tags: ["Exchange rates"],
+          security: [],
+          responses: {
+            200: {
+              description: "Слаги валют",
+              content: {
+                "application/json": {
+                  schema: {
+                    type: "object",
+                    properties: {
+                      generatedAt: { type: "string" },
+                      count: { type: "integer" },
+                      slugs: { type: "array", items: { type: "string" } },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/sample": {
+        get: {
+          operationId: "sample",
+          summary: "Три примера курсов без оплаты",
+          tags: ["Exchange rates"],
+          security: [],
+          responses: { 200: { description: "Примеры" } },
+        },
+      },
+      "/health": {
+        get: {
+          operationId: "health",
+          summary: "Проверка живости",
+          tags: ["Service"],
+          security: [],
+          responses: { 200: { description: "Сервис жив" } },
+        },
+      },
+    },
+  };
+}
+
 function rootDoc(url) {
   const base = url.origin;
   return {
     service: "RateScout — курсы обменников для ИИ-агентов",
     description:
       "Агрегированные курсы обмена валют и криптовалют с российских обменников. " +
-      "Платный доступ по протоколу x402: оплата USDT в сети BNB Chain, без регистрации и API-ключей.",
+      "Платный доступ по протоколу x402: оплата в USDT (BNB Chain) или USDC (Base), " +
+      "без регистрации и API-ключей.",
+    // Обе сети равноправны: агент платит там, где у него есть средства.
     pricing: {
-      network: NETWORK,
-      asset: ASSET,
-      assetSymbol: "USDT",
-      assetName: ASSET_NAME,
-      decimals: DECIMALS,
-      assetTransferMethod: TRANSFER_METHOD,
-      payTo: WALLET,
+      networks: Object.values(NETWORKS).map((n) => ({
+        network: n.network,
+        asset: n.asset,
+        assetSymbol: n.network === NETWORKS.base.network ? "USDC" : "USDT",
+        assetName: n.name,
+        decimals: n.decimals,
+        assetTransferMethod: n.transferMethod,
+        payTo: n.payTo,
+      })),
       facilitator: FACILITATOR,
     },
+    // Оставлено для совместимости с клиентами, читающими плоские поля.
+    network: NETWORK,
+    asset: ASSET,
+    payTo: WALLET,
     endpoints: {
       free: {
         "GET /": "это описание",
@@ -443,7 +707,11 @@ function rootDoc(url) {
       paid: Object.fromEntries(
         Object.entries(PAID).map(([p, r]) => [
           `GET ${p}`,
-          { priceUsd: r.priceUsd, asset: "USDT", network: NETWORK, description: r.description },
+          {
+            priceUsd: r.priceUsd,
+            networks: Object.values(NETWORKS).map((n) => n.network),
+            description: r.description,
+          },
         ]),
       ),
     },
@@ -502,11 +770,29 @@ async function route(request, ctx) {
   }
 
   if (pathname === "/health") {
-    return json({ ok: true, network: NETWORK, asset: "USDT", payTo: WALLET });
+    return json({
+      ok: true,
+      network: NETWORK,
+      asset: "USDT",
+      payTo: WALLET,
+      networks: Object.values(NETWORKS).map((n) => ({
+        network: n.network,
+        asset: n.network === NETWORKS.base.network ? "USDC" : "USDT",
+        payTo: n.payTo,
+      })),
+    });
   }
 
   if (pathname === "/") {
     return json(rootDoc(url), 200, { "cache-control": "public, max-age=300" });
+  }
+
+  // Канонический документ обнаружения: его читает x402scan при регистрации.
+  if (pathname === "/openapi.json") {
+    return json(openapiDoc(url), 200, {
+      "cache-control": "public, max-age=600",
+      "access-control-allow-origin": "*",
+    });
   }
 
   if (pathname === "/sample") {
@@ -553,10 +839,17 @@ globalThis.__X402_TEST__ = {
   ASSET,
   TRANSFER_METHOD,
   DECIMALS,
+  NETWORKS,
+  DEFAULT_NETWORK,
   PAID,
   toAtomic,
   buildPaymentRequired,
   paymentRequirements,
+  allPaymentRequirements,
+  pickRequirements,
+  openapiDoc,
+  NETWORKS,
+  DEFAULT_NETWORK,
   b64encodeJson,
   b64decodeJson,
   splitPair,
