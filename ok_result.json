@@ -1,6 +1,6 @@
 {
   "ok": false,
-  "error": "HTTP Error 503: Backend.max_conn reached",
+  "error": "OK 401: AUTH_LOGIN : LOGOUT_ALL",
   "next": "46flbt.jpg",
   "kind": "картинка"
 }
